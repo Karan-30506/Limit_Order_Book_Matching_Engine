@@ -5,7 +5,6 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QBrush>
-#include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
 #include <QCloseEvent>
@@ -16,7 +15,7 @@
 #include <QSaveFile>
 #include <QFont>
 #include <QGridLayout>
-#include <QGraphicsEllipseItem>
+#include <QGraphicsRectItem>
 #include <QGraphicsScene>
 #include <QGraphicsTextItem>
 #include <QGraphicsView>
@@ -25,6 +24,7 @@
 #include <QLineEdit>
 #include <QKeySequence>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QOpenGLWidget>
 #include <QPainter>
 #include <QPen>
@@ -44,6 +44,7 @@
 #include <QTimer>
 #include <QTreeWidget>
 #include <QTextStream>
+#include <QToolTip>
 #include <QStringList>
 #include <QVariantAnimation>
 #include <QWheelEvent>
@@ -60,6 +61,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <unordered_map>
 
 #include "CsvReader.hpp"
 #include "CsvWorker.hpp"
@@ -67,7 +69,14 @@
 class TreeGraphicsView : public QGraphicsView {
 public:
     explicit TreeGraphicsView(QGraphicsScene* scene, QWidget* parent = nullptr)
-        : QGraphicsView(scene, parent) {}
+        : QGraphicsView(scene, parent) {
+        setViewport(new QOpenGLWidget);
+        setRenderHint(QPainter::Antialiasing);
+        setBackgroundBrush(QColor("#181825"));
+        setDragMode(QGraphicsView::ScrollHandDrag);
+        setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+        setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    }
 
     void zoomBy(double factor) {
         const double next = std::clamp(zoom_ * factor, 0.25, 3.0);
@@ -190,8 +199,6 @@ MainWindow::MainWindow(QWidget* parent)
     QSettings settings;
     restoreGeometry(settings.value(QStringLiteral("window/geometry")).toByteArray());
     restoreState(settings.value(QStringLiteral("window/state")).toByteArray());
-    reducedMotion_ = settings.value(QStringLiteral("ui/reducedMotion"), false).toBool();
-    treeOpenGl_ = settings.value(QStringLiteral("ui/openGLTree"), true).toBool();
     sessionStart_ = std::chrono::steady_clock::now();
     lastRateSampleTime_ = sessionStart_;
     createNavigation();
@@ -202,26 +209,6 @@ MainWindow::MainWindow(QWidget* parent)
     dashboardTimer_->setInterval(1000);
     connect(dashboardTimer_, &QTimer::timeout, this, &MainWindow::updateMetricsDashboard);
     dashboardTimer_->start();
-    connect(modeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, [this](int index) {
-                if (!engineReady_ || engineRequestPending_ || batchInFlight_) return;
-                const bool newMode = index == 1;
-                if (newMode == fullSystemMode_) return;
-                if (submissionCalls_ != 0 || batchTimer_->isActive()) {
-                    const auto answer = QMessageBox::question(
-                        this, QStringLiteral("Change run mode"),
-                        QStringLiteral("Changing the mode resets the live book and event log. Continue?"));
-                    if (answer != QMessageBox::Yes) {
-                        modeCombo_->blockSignals(true);
-                        modeCombo_->setCurrentIndex(fullSystemMode_ ? 1 : 0);
-                        modeCombo_->blockSignals(false);
-                        return;
-                    }
-                }
-                fullSystemMode_ = newMode;
-                resetSession();
-            });
-
     engineThread_ = new QThread(this);
     engineWorker_ = new EngineWorker;
     engineWorker_->moveToThread(engineThread_);
@@ -233,18 +220,16 @@ MainWindow::MainWindow(QWidget* parent)
                     return;
                 }
                 engineReady_ = true;
-                modeCombo_->setEnabled(true);
                 setOrderActionsEnabled(true);
                 sessionStart_ = std::chrono::steady_clock::now();
                 lastRateSampleTime_ = sessionStart_;
                 applyBookSnapshot(snapshot);
-                statusBar()->showMessage(QStringLiteral("Ready - engine-only mode"));
+                statusBar()->showMessage(QStringLiteral("Ready - integrated mode"));
             });
     connect(engineWorker_, &EngineWorker::operationCompleted,
             this, &MainWindow::handleEngineReply);
     engineThread_->start();
-    modeCombo_->setEnabled(false);
-    engineWorker_->initialize(fullSystemMode_);
+    engineWorker_->initialize(true);
 
     csvThread_ = new QThread(this);
     csvWorker_ = new CsvWorker;
@@ -291,8 +276,6 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/state"), saveState());
-    settings.setValue(QStringLiteral("ui/reducedMotion"), reducedMotion_);
-    settings.setValue(QStringLiteral("ui/openGLTree"), treeOpenGl_);
     settings.sync();
     if (settings.status() != QSettings::NoError) {
         statusBar()->showMessage(QStringLiteral("Could not save GUI preferences."), 5000);
@@ -377,28 +360,6 @@ QWidget* MainWindow::createBookPanel() {
     auto* layout = new QVBoxLayout(panel);
 
     auto* controls = new QHBoxLayout;
-    controls->addWidget(new QLabel(QStringLiteral("Runtime path:")));
-    modeCombo_ = new QComboBox;
-    modeCombo_->setMaximumWidth(420);
-    modeCombo_->addItems({QStringLiteral("Engine only (Worklets 1-2)"),
-                          QStringLiteral("Full system (Worklets 1-3)")});
-    controls->addWidget(modeCombo_);
-    auto* openGlToggle = new QCheckBox(QStringLiteral("OpenGL tree view"));
-    openGlToggle->setAccessibleDescription(
-        QStringLiteral("Use the OpenGL viewport for tree rendering; disable if unsupported."));
-    openGlToggle->setChecked(treeOpenGl_);
-    connect(openGlToggle, &QCheckBox::toggled, this, [this](bool enabled) {
-        treeOpenGl_ = enabled;
-        graphicsView_->setViewport(enabled ? static_cast<QWidget*>(new QOpenGLWidget)
-                                           : new QWidget);
-    });
-    controls->addWidget(openGlToggle);
-    auto* reducedMotionToggle = new QCheckBox(QStringLiteral("Reduce animations"));
-    reducedMotionToggle->setAccessibleName(QStringLiteral("Reduce trade animations"));
-    reducedMotionToggle->setChecked(reducedMotion_);
-    connect(reducedMotionToggle, &QCheckBox::toggled, this,
-            [this](bool enabled) { reducedMotion_ = enabled; });
-    controls->addWidget(reducedMotionToggle);
     auto* zoomOut = new QPushButton(QStringLiteral("-"));
     zoomOut->setToolTip(QStringLiteral("Zoom out (mouse wheel down over the tree also works)"));
     zoomOut->setMaximumWidth(38);
@@ -449,6 +410,7 @@ QWidget* MainWindow::createBookPanel() {
         if (graphicsScene_->selectedItems().empty()) return;
         const QGraphicsItem* selected = graphicsScene_->selectedItems().front();
         const Side side = selected->data(0).toInt() == 0 ? Side::Buy : Side::Sell;
+        focusedQueueOrderID_ = 0;
         refreshQueue(side, selected->data(1).toInt());
         bookTabs_->setCurrentWidget(queueTable_->parentWidget());
     });
@@ -630,6 +592,52 @@ QWidget* MainWindow::createOrderPanel() {
     orderHistoryTable_->setColumnWidth(6, 110);
     orderHistoryTable_->setColumnWidth(7, 360);
     activityTabs->addTab(orderHistoryTable_, QStringLiteral("Order history"));
+
+    auto* depthPanel = new QWidget;
+    auto* depthLayout = new QVBoxLayout(depthPanel);
+    auto* depthControls = new QHBoxLayout;
+    depthControls->addWidget(new QLabel(QStringLiteral(
+        "Top K orders per side by price-time priority:")));
+    topKInput_ = new QSpinBox;
+    topKInput_->setObjectName(QStringLiteral("topKInput"));
+    topKInput_->setAccessibleName(QStringLiteral("Number of top orders per side"));
+    topKInput_->setRange(1, 1000);
+    topKInput_->setValue(5);
+    depthControls->addWidget(topKInput_);
+    depthControls->addStretch();
+    depthLayout->addLayout(depthControls);
+    auto* topKSplit = new QSplitter(Qt::Horizontal, depthPanel);
+    topBuyOrdersTable_ = new QTableWidget;
+    topSellOrdersTable_ = new QTableWidget;
+    configureTable(topBuyOrdersTable_, {QStringLiteral("BUY order ID"),
+        QStringLiteral("Price"), QStringLiteral("Remaining"), QStringLiteral("FIFO")});
+    configureTable(topSellOrdersTable_, {QStringLiteral("SELL order ID"),
+        QStringLiteral("Price"), QStringLiteral("Remaining"), QStringLiteral("FIFO")});
+    topBuyOrdersTable_->setObjectName(QStringLiteral("topBuyOrdersTable"));
+    topSellOrdersTable_->setObjectName(QStringLiteral("topSellOrdersTable"));
+    topBuyOrdersTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    topSellOrdersTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    topBuyOrdersTable_->setToolTip(QStringLiteral(
+        "Click an order to open its price level and FIFO queue in the Order Book tab."));
+    topSellOrdersTable_->setToolTip(topBuyOrdersTable_->toolTip());
+    topKSplit->addWidget(topBuyOrdersTable_);
+    topKSplit->addWidget(topSellOrdersTable_);
+    depthLayout->addWidget(topKSplit, 1);
+    activityTabs->addTab(depthPanel, QStringLiteral("Top K orders"));
+    connect(topKInput_, qOverload<int>(&QSpinBox::valueChanged),
+            this, &MainWindow::updateTopKOrders);
+    const auto connectTopOrderClick = [this](QTableWidget* table) {
+        connect(table, &QTableWidget::cellClicked, this,
+                [this, table](int row, int) {
+            QTableWidgetItem* item = table->item(row, 0);
+            if (!item) return;
+            openOrderQueue(item->data(Qt::UserRole).toInt(),
+                           static_cast<Side>(item->data(Qt::UserRole + 1).toInt()),
+                           item->data(Qt::UserRole + 2).toInt());
+        });
+    };
+    connectTopOrderClick(topBuyOrdersTable_);
+    connectTopOrderClick(topSellOrdersTable_);
     activityLayout->addWidget(activityTabs);
     splitter->addWidget(activityPanel);
     splitter->setStretchFactor(0, 2);
@@ -660,12 +668,53 @@ QWidget* MainWindow::createQueuePanel() {
     return panel;
 }
 
+void MainWindow::updateTopKOrders() {
+    if (!topKInput_ || !topBuyOrdersTable_ || !topSellOrdersTable_) return;
+    topBuyOrdersTable_->setRowCount(0);
+    topSellOrdersTable_->setRowCount(0);
+    const int limit = topKInput_->value();
+    int buyCount = 0;
+    int sellCount = 0;
+    for (const OrderSnapshot& order : bookSnapshot_.openOrders) {
+        QTableWidget* table = order.side == Side::Buy
+            ? topBuyOrdersTable_ : topSellOrdersTable_;
+        int& count = order.side == Side::Buy ? buyCount : sellCount;
+        if (count >= limit) continue;
+        const int row = table->rowCount();
+        table->insertRow(row);
+        auto* idItem = tableItem(QString::number(order.id));
+        idItem->setData(Qt::UserRole, order.id);
+        idItem->setData(Qt::UserRole + 1, static_cast<int>(order.side));
+        idItem->setData(Qt::UserRole + 2, order.price);
+        table->setItem(row, 0, idItem);
+        table->setItem(row, 1, tableItem(QString::number(order.price)));
+        table->setItem(row, 2, tableItem(QString::number(order.quantity)));
+        table->setItem(row, 3, tableItem(QString::number(order.fifoPosition)));
+        table->item(row, 0)->setForeground(sideColor(order.side));
+        ++count;
+    }
+}
+
+void MainWindow::openOrderQueue(int orderID, Side side, int price) {
+    focusedQueueOrderID_ = orderID;
+    bookNavButton_->click();
+    refreshQueue(side, price);
+    bookTabs_->setCurrentWidget(queueTable_->parentWidget());
+    for (int row = 0; row < queueTable_->rowCount(); ++row) {
+        if (queueTable_->item(row, 1) &&
+            queueTable_->item(row, 1)->text().toInt() == orderID) {
+            queueTable_->setCurrentCell(row, 1);
+            break;
+        }
+    }
+}
+
 QWidget* MainWindow::createReplayPanel() {
     auto* panel = new QWidget;
     auto* layout = new QVBoxLayout(panel);
     layout->setContentsMargins(22, 18, 22, 18);
     layout->setSpacing(12);
-    auto* heading = new QLabel(QStringLiteral("Worklet 3 - Event Replay & Reconstruction"));
+    auto* heading = new QLabel(QStringLiteral("Event Replay & Reconstruction"));
     heading->setObjectName(QStringLiteral("pageTitle"));
     layout->addWidget(heading);
     auto* controls = new QHBoxLayout;
@@ -724,10 +773,70 @@ QWidget* MainWindow::createReplayPanel() {
     layout->addWidget(replayProgress_);
 
     auto* tabs = new QTabWidget;
+    auto* reconstructedPage = new QWidget;
+    auto* reconstructedLayout = new QHBoxLayout(reconstructedPage);
+    auto* reconstructedSplit = new QSplitter(Qt::Horizontal, reconstructedPage);
+    auto* replayOrdersPanel = new QWidget;
+    auto* replayOrdersLayout = new QVBoxLayout(replayOrdersPanel);
+    auto* replayOrdersHeading = new QLabel(QStringLiteral("Replayed active orders"));
+    replayOrdersHeading->setObjectName(QStringLiteral("sectionTitle"));
+    replayOrdersLayout->addWidget(replayOrdersHeading);
     replayTable_ = new QTableWidget;
-    configureTable(replayTable_, {QStringLiteral("Side"), QStringLiteral("Price"),
-        QStringLiteral("Total quantity"), QStringLiteral("Order IDs (FIFO)")});
-    tabs->addTab(replayTable_, QStringLiteral("Reconstructed book"));
+    replayTable_->setObjectName(QStringLiteral("replayedOrdersTable"));
+    configureTable(replayTable_, {QStringLiteral("Order ID"), QStringLiteral("Type"),
+        QStringLiteral("Side"), QStringLiteral("Price"), QStringLiteral("Remaining"),
+        QStringLiteral("Timestamp")});
+    replayOrdersLayout->addWidget(replayTable_, 1);
+    reconstructedSplit->addWidget(replayOrdersPanel);
+
+    auto* replayTreePanel = new QWidget;
+    auto* replayTreeLayout = new QVBoxLayout(replayTreePanel);
+    auto* replayTreeControls = new QHBoxLayout;
+    auto* replayTreeHeading = new QLabel(QStringLiteral("Reconstructed price-level tree"));
+    replayTreeHeading->setObjectName(QStringLiteral("sectionTitle"));
+    replayTreeControls->addWidget(replayTreeHeading);
+    replayTreeControls->addStretch();
+    auto* zoomOutButton = new QPushButton(QStringLiteral("-"));
+    zoomOutButton->setObjectName(QStringLiteral("reconstructedTreeZoomOut"));
+    zoomOutButton->setToolTip(QStringLiteral("Zoom out of the reconstructed tree"));
+    connect(zoomOutButton, &QPushButton::clicked, this,
+            [this] { replayTreeView_->zoomBy(1.0 / 1.15); });
+    replayTreeControls->addWidget(zoomOutButton);
+    auto* zoomInButton = new QPushButton(QStringLiteral("+"));
+    zoomInButton->setObjectName(QStringLiteral("reconstructedTreeZoomIn"));
+    zoomInButton->setToolTip(QStringLiteral("Zoom into the reconstructed tree"));
+    connect(zoomInButton, &QPushButton::clicked, this,
+            [this] { replayTreeView_->zoomBy(1.15); });
+    replayTreeControls->addWidget(zoomInButton);
+    auto* fitTreeButton = new QPushButton(QStringLiteral("Fit tree"));
+    fitTreeButton->setObjectName(QStringLiteral("reconstructedTreeFit"));
+    fitTreeButton->setToolTip(QStringLiteral("Fit the reconstructed tree in this view"));
+    connect(fitTreeButton, &QPushButton::clicked, this, [this] {
+        replayTreeView_->fitScene(replayTreeScene_->sceneRect());
+    });
+    replayTreeControls->addWidget(fitTreeButton);
+    auto* compareLiveButton = new QPushButton(QStringLiteral("Show live book"));
+    compareLiveButton->setToolTip(QStringLiteral(
+        "Open the live Order Book page to compare it with this reconstructed tree."));
+    connect(compareLiveButton, &QPushButton::clicked, this, [this] {
+        bookNavButton_->click();
+    });
+    replayTreeControls->addWidget(compareLiveButton);
+    replayTreeLayout->addLayout(replayTreeControls);
+    replayTreeSummary_ = new QLabel(QStringLiteral("No reconstructed levels yet."));
+    replayTreeLayout->addWidget(replayTreeSummary_);
+    replayTreeScene_ = new QGraphicsScene(this);
+    replayTreeScene_->setBackgroundBrush(QColor("#181825"));
+    replayTreeView_ = new TreeGraphicsView(replayTreeScene_);
+    replayTreeView_->setObjectName(QStringLiteral("reconstructedTreeView"));
+    replayTreeView_->setMinimumSize(420, 300);
+    replayTreeView_->setAccessibleName(QStringLiteral("Reconstructed buy and sell price-level trees"));
+    replayTreeLayout->addWidget(replayTreeView_, 1);
+    reconstructedSplit->addWidget(replayTreePanel);
+    reconstructedSplit->setStretchFactor(0, 1);
+    reconstructedSplit->setStretchFactor(1, 2);
+    reconstructedLayout->addWidget(reconstructedSplit);
+    tabs->addTab(reconstructedPage, QStringLiteral("Reconstructed book"));
     auto* eventPage = new QWidget;
     auto* eventPageLayout = new QVBoxLayout(eventPage);
     auto* eventPageControls = new QHBoxLayout;
@@ -822,7 +931,7 @@ QWidget* MainWindow::createMetricsPanel() {
     auto* layout = new QVBoxLayout(panel);
     layout->setContentsMargins(22, 18, 22, 18);
     layout->setSpacing(14);
-    auto* heading = new QLabel(QStringLiteral("Performance & Worklet 3"));
+    auto* heading = new QLabel(QStringLiteral("Performance"));
     heading->setObjectName(QStringLiteral("pageTitle"));
     layout->addWidget(heading);
     metricSummary_ = new QLabel(QStringLiteral(
@@ -842,14 +951,12 @@ QWidget* MainWindow::createMetricsPanel() {
                                 latencyMetricValue_, QColor("#cba6f7")));
     cards->addWidget(metricCard(QStringLiteral("P95 / P99 LATENCY"),
                                 percentileMetricValue_, QColor("#fab387")));
-    cards->addWidget(metricCard(QStringLiteral("EVENTS LOGGED"),
-                                eventMetricValue_, QColor("#94e2d5")));
     layout->addLayout(cards);
 
-    feedSummary_ = new QLabel;
-    feedSummary_->setObjectName(QStringLiteral("feedSummary"));
-    feedSummary_->setWordWrap(true);
-    layout->addWidget(feedSummary_);
+    eventActivitySummary_ = new QLabel;
+    eventActivitySummary_->setObjectName(QStringLiteral("eventActivitySummary"));
+    eventActivitySummary_->setWordWrap(true);
+    layout->addWidget(eventActivitySummary_);
     auto* artifactControls = new QHBoxLayout;
     auto* exportMetricsButton = new QPushButton(QStringLiteral("Export run metrics CSV"));
     exportMetricsButton->setAccessibleName(QStringLiteral("Export run metrics CSV"));
@@ -876,6 +983,7 @@ QWidget* MainWindow::createMetricsPanel() {
         latencyRangeLocked_ = false;
         activityRangeLocked_ = false;
         throughputRangeLocked_ = false;
+        matchPriceRangeLocked_ = false;
         updateMetricsDashboard();
     });
     artifactControls->addWidget(resetChartZoomButton_);
@@ -916,7 +1024,7 @@ QWidget* MainWindow::createMetricsPanel() {
     activityPlot_->graph(0)->setPen(QPen(QColor("#a6e3a1"), 2));
     activityPlot_->graph(1)->setName(QStringLiteral("Trades"));
     activityPlot_->graph(1)->setPen(QPen(QColor("#f9e2af"), 2));
-    activityPlot_->graph(2)->setName(QStringLiteral("Worklet 3 events"));
+    activityPlot_->graph(2)->setName(QStringLiteral("Open orders"));
     activityPlot_->graph(2)->setPen(QPen(QColor("#89b4fa"), 2));
     colorAxis(activityPlot_->xAxis);
     colorAxis(activityPlot_->yAxis);
@@ -926,7 +1034,7 @@ QWidget* MainWindow::createMetricsPanel() {
     activityPlot_->yAxis->setRange(0, 10);
     activityPlot_->setInteractions(QCP::iRangeDrag | QCP::iRangeZoom);
     activityPlot_->setMinimumHeight(420);
-    chartTabs->addTab(activityPlot_, QStringLiteral("Session activity"));
+    chartTabs->addTab(activityPlot_, QStringLiteral("Order activity"));
 
     throughputPlot_ = new QCustomPlot;
     throughputPlot_->setObjectName(QStringLiteral("throughputPlot"));
@@ -950,6 +1058,39 @@ QWidget* MainWindow::createMetricsPanel() {
     throughputPlot_->setInteractions(QCP::iRangeDrag | QCP::iRangeZoom);
     throughputPlot_->setMinimumHeight(420);
     chartTabs->addTab(throughputPlot_, QStringLiteral("Throughput"));
+
+    matchPricePlot_ = new QCustomPlot;
+    matchPricePlot_->setObjectName(QStringLiteral("matchPricePlot"));
+    matchPricePlot_->setBackground(QColor("#181825"));
+    matchPricePlot_->legend->setVisible(true);
+    matchPricePlot_->legend->setBrush(QColor("#1e1e2e"));
+    matchPricePlot_->legend->setTextColor(QColor("#cdd6f4"));
+    const QStringList matchSeries = {
+        QStringLiteral("Limit buy"), QStringLiteral("Limit sell")};
+    const QList<QColor> matchColors = {
+        QColor("#89b4fa"), QColor("#f38ba8")};
+    for (int graph = 0; graph < matchSeries.size(); ++graph) {
+        matchPricePlot_->addGraph();
+        matchPricePlot_->graph(graph)->setName(matchSeries[graph]);
+        matchPricePlot_->graph(graph)->setPen(QPen(matchColors[graph], 2));
+        matchPricePlot_->graph(graph)->setScatterStyle(
+            QCPScatterStyle(QCPScatterStyle::ssCircle, matchColors[graph], 7));
+    }
+    colorAxis(matchPricePlot_->xAxis);
+    colorAxis(matchPricePlot_->yAxis);
+    for (QCPAxis* axis : {matchPricePlot_->xAxis, matchPricePlot_->yAxis}) {
+        axis->grid()->setVisible(true);
+        axis->grid()->setSubGridVisible(true);
+        axis->grid()->setPen(QPen(QColor("#45475a"), 1, Qt::DotLine));
+        axis->grid()->setSubGridPen(QPen(QColor("#313244"), 1, Qt::DotLine));
+    }
+    matchPricePlot_->xAxis->setLabel(QStringLiteral("Submission number"));
+    matchPricePlot_->yAxis->setLabel(QStringLiteral("Execution price"));
+    matchPricePlot_->xAxis->setRange(0, 10);
+    matchPricePlot_->yAxis->setRange(0, 100);
+    matchPricePlot_->setInteractions(QCP::iRangeDrag | QCP::iRangeZoom);
+    matchPricePlot_->setMinimumHeight(420);
+    chartTabs->addTab(matchPricePlot_, QStringLiteral("Match prices"));
     connect(latencyPlot_, &QCustomPlot::mousePress, this,
             [this](QMouseEvent*) { latencyRangeLocked_ = true; });
     connect(latencyPlot_, &QCustomPlot::mouseWheel, this,
@@ -962,6 +1103,43 @@ QWidget* MainWindow::createMetricsPanel() {
             [this](QMouseEvent*) { throughputRangeLocked_ = true; });
     connect(throughputPlot_, &QCustomPlot::mouseWheel, this,
             [this](QWheelEvent*) { throughputRangeLocked_ = true; });
+    connect(matchPricePlot_, &QCustomPlot::mousePress, this,
+            [this](QMouseEvent*) { matchPriceRangeLocked_ = true; });
+    connect(matchPricePlot_, &QCustomPlot::mouseWheel, this,
+            [this](QWheelEvent*) { matchPriceRangeLocked_ = true; });
+    connect(matchPricePlot_, &QCustomPlot::mouseMove, this,
+            [this](QMouseEvent* event) {
+        constexpr double hoverRadius = 13.0;
+        const MatchPointInfo* nearest = nullptr;
+        double nearestDistance = hoverRadius * hoverRadius;
+        for (const MatchPointInfo& point : matchPointInfo_) {
+            const double dx = matchPricePlot_->xAxis->coordToPixel(
+                static_cast<double>(point.submission)) - event->pos().x();
+            const double dy = matchPricePlot_->yAxis->coordToPixel(point.price) -
+                event->pos().y();
+            const double distance = dx * dx + dy * dy;
+            if (distance < nearestDistance) {
+                nearestDistance = distance;
+                nearest = &point;
+            }
+        }
+        if (!nearest) {
+            QToolTip::hideText();
+            return;
+        }
+        const QString side = nearest->graph == 0
+            ? QStringLiteral("Limit buy") : QStringLiteral("Limit sell");
+        const QString details = QStringLiteral(
+            "%1 execution\nSubmission: %2\nTrade ID: %3\nBuy order ID: %4\nSell order ID: %5\nPrice: %6\nQuantity: %7")
+            .arg(side)
+            .arg(static_cast<qulonglong>(nearest->submission))
+            .arg(static_cast<qulonglong>(nearest->tradeID))
+            .arg(nearest->buyOrderID)
+            .arg(nearest->sellOrderID)
+            .arg(nearest->price)
+            .arg(nearest->quantity);
+        QToolTip::showText(event->globalPosition().toPoint(), details, matchPricePlot_);
+    });
     layout->addWidget(chartTabs, 1);
     return panel;
 }
@@ -977,7 +1155,7 @@ void MainWindow::resetSession() {
     engineRequestPending_ = true;
     resetRequestID_ = nextRequestID_++;
     setOrderActionsEnabled(false);
-    engineWorker_->reset(fullSystemMode_, resetRequestID_);
+    engineWorker_->reset(true, resetRequestID_);
     submissionCalls_ = 0;
     acceptedOrders_ = 0;
     displayedTradeCount_ = 0;
@@ -986,11 +1164,18 @@ void MainWindow::resetSession() {
     latencyRangeLocked_ = false;
     activityRangeLocked_ = false;
     throughputRangeLocked_ = false;
+    matchPriceRangeLocked_ = false;
     plottedActivitySubmission_ = 0;
+    plottedActivityAccepted_ = 0;
+    plottedActivityTrades_ = 0;
+    plottedActivityOpenOrders_ = 0;
+    latestRestingOrderID_ = 0;
+    latestRestingPrice_ = 0;
+    focusedQueueOrderID_ = 0;
     replayEventCount_ = 0;
     replayCursor_ = 0;
     replayEventPageRequestID_ = 0;
-    replayTable_->setRowCount(0);
+    updateReplayView(ReplaySnapshot{});
     eventTable_->setRowCount(0);
     replayEventPageLabel_->setText(QStringLiteral("No events loaded"));
     replayEventPreviousButton_->setEnabled(false);
@@ -1028,6 +1213,16 @@ void MainWindow::resetSession() {
         throughputPlot_->xAxis->setRange(0, 60);
         throughputPlot_->yAxis->setRange(0, 10);
         throughputPlot_->replot();
+    }
+    if (matchPricePlot_) {
+        for (int graph = 0; graph < matchPricePlot_->graphCount(); ++graph) {
+            matchPricePlot_->graph(graph)->data()->clear();
+        }
+        matchPointInfo_.clear();
+        matchPriceRangeLocked_ = false;
+        matchPricePlot_->xAxis->setRange(0, 10);
+        matchPricePlot_->yAxis->setRange(0, 100);
+        matchPricePlot_->replot();
     }
     bookSnapshot_ = BookSnapshot{};
     applyBookSnapshot(bookSnapshot_);
@@ -1131,6 +1326,18 @@ void MainWindow::refreshBook() {
 void MainWindow::applyBookSnapshot(const BookSnapshot& snapshot) {
     if (!buyTree_ || !sellTree_) return;
     bookSnapshot_ = snapshot;
+    if (latestRestingOrderID_ != 0) {
+        const auto latestOrder = std::find_if(
+            snapshot.openOrders.begin(), snapshot.openOrders.end(),
+            [this](const OrderSnapshot& order) {
+                return order.id == latestRestingOrderID_ &&
+                       order.side == latestRestingSide_ &&
+                       order.price == latestRestingPrice_;
+            });
+        if (latestOrder == snapshot.openOrders.end()) {
+            latestRestingOrderID_ = 0;
+        }
+    }
     if (snapshot.hasBestBid && snapshot.hasBestAsk) {
         bookSummary_->setText(QStringLiteral("BEST BID  %1     BEST ASK  %2     SPREAD  %3")
             .arg(snapshot.bestBid).arg(snapshot.bestAsk)
@@ -1148,10 +1355,14 @@ void MainWindow::applyBookSnapshot(const BookSnapshot& snapshot) {
     constexpr double treeGap = 130.0;
     const double buyWidth = drawBookTree(
         graphicsScene_, snapshot.buyLevels, snapshot.buyRoot, 0.0,
-        sideColor(Side::Buy), Side::Buy);
+        sideColor(Side::Buy), Side::Buy,
+        latestRestingOrderID_ != 0 && latestRestingSide_ == Side::Buy
+            ? latestRestingPrice_ : -1);
     const double sellWidth = drawBookTree(
         graphicsScene_, snapshot.sellLevels, snapshot.sellRoot, buyWidth + treeGap,
-        sideColor(Side::Sell), Side::Sell);
+        sideColor(Side::Sell), Side::Sell,
+        latestRestingOrderID_ != 0 && latestRestingSide_ == Side::Sell
+            ? latestRestingPrice_ : -1);
     const double sceneWidth = std::max(900.0, buyWidth + treeGap + sellWidth);
     const auto treeHeight = [](const std::vector<PriceLevelSnapshot>& levels, int root) {
         std::function<int(int)> height = [&](int index) {
@@ -1164,7 +1375,7 @@ void MainWindow::applyBookSnapshot(const BookSnapshot& snapshot) {
     const int maxHeight = std::max(treeHeight(snapshot.buyLevels, snapshot.buyRoot),
                                    treeHeight(snapshot.sellLevels, snapshot.sellRoot));
     graphicsScene_->setSceneRect(0, 0, sceneWidth,
-        std::max(380.0, 120.0 + maxHeight * 105.0));
+        std::max(380.0, 140.0 + maxHeight * 125.0));
     ordersTable_->setRowCount(static_cast<int>(snapshot.openOrders.size()));
     orderPageOrdersTable_->setRowCount(static_cast<int>(snapshot.openOrders.size()));
     for (std::size_t row = 0; row < snapshot.openOrders.size(); ++row) {
@@ -1196,7 +1407,7 @@ void MainWindow::applyBookSnapshot(const BookSnapshot& snapshot) {
         tradesTable_->item(static_cast<int>(row), 2)->setForeground(sideColor(Side::Sell));
         orderPageTradesTable_->item(static_cast<int>(row), 1)->setForeground(sideColor(Side::Buy));
         orderPageTradesTable_->item(static_cast<int>(row), 2)->setForeground(sideColor(Side::Sell));
-        if (row >= displayedTradeCount_ && !reducedMotion_) {
+        if (row >= displayedTradeCount_) {
             for (int col = 0; col < tradesTable_->columnCount(); ++col) {
                 tradesTable_->item(static_cast<int>(row), col)->setBackground(QColor("#a6e3a1"));
             }
@@ -1222,9 +1433,15 @@ void MainWindow::applyBookSnapshot(const BookSnapshot& snapshot) {
         }
     }
     displayedTradeCount_ = snapshot.trades.size();
-    queueTable_->setRowCount(0);
-    queueSummary_->setText(QStringLiteral("Select a rendered AVL node or price level to inspect its FIFO queue."));
-    queueSummary_->setStyleSheet(QString());
+    updateTopKOrders();
+    if (latestRestingOrderID_ != 0) {
+        refreshQueue(latestRestingSide_, latestRestingPrice_);
+    } else {
+        queueTable_->setRowCount(0);
+        queueSummary_->setText(QStringLiteral(
+            "Select a rendered AVL node or price level to inspect its FIFO queue."));
+        queueSummary_->setStyleSheet(QString());
+    }
     updateMetricsDashboard();
 }
 
@@ -1234,7 +1451,6 @@ void MainWindow::setOrderActionsEnabled(bool enabled) {
     cancelOrderButton_->setEnabled(ready);
     modifyOrderButton_->setEnabled(ready);
     loadOrderButton_->setEnabled(ready);
-    modeCombo_->setEnabled(ready);
     resetBookButton_->setEnabled(ready && !batchTimer_->isActive());
     cancelBatchButton_->setEnabled(batchTimer_->isActive() || batchInFlight_);
 }
@@ -1300,7 +1516,7 @@ void MainWindow::handleEngineReply(const EngineReply& reply) {
         replayCursor_ = 0;
         replayEventPageStart_ = 0;
         updateReplayProgress(0);
-        replayTable_->setRowCount(0);
+        updateReplayView(ReplaySnapshot{});
         replayStatus_->setStyleSheet(QString());
         displayReplayEventPage(reply);
         replayStatus_->setText(QStringLiteral(
@@ -1423,18 +1639,6 @@ void MainWindow::handleEngineReply(const EngineReply& reply) {
         engineRequestPending_ = false;
         if (!reply.success) {
             showError(QStringLiteral("Could not reset the engine: %1").arg(reply.message));
-            if (fullSystemMode_) {
-                fullSystemMode_ = false;
-                modeCombo_->blockSignals(true);
-                modeCombo_->setCurrentIndex(0);
-                modeCombo_->blockSignals(false);
-                engineRequestPending_ = true;
-                resetRequestID_ = nextRequestID_++;
-                engineWorker_->reset(false, resetRequestID_);
-                statusBar()->showMessage(
-                    QStringLiteral("Retrying in engine-only mode..."), 5000);
-                return;
-            }
             engineReady_ = false;
             setOrderActionsEnabled(false);
         } else {
@@ -1453,6 +1657,7 @@ void MainWindow::handleEngineReply(const EngineReply& reply) {
             ++submissionCalls_;
             recordMetric(latency);
         }
+        recordOrderOutcomes(reply);
         for (const OrderOutcomeSnapshot& outcome : reply.outcomes) {
             const int row = orderHistoryTable_->rowCount();
             orderHistoryTable_->insertRow(row);
@@ -1504,12 +1709,13 @@ void MainWindow::handleEngineReply(const EngineReply& reply) {
 
     engineRequestPending_ = false;
     setOrderActionsEnabled(true);
-    applyBookSnapshot(reply.snapshot);
     for (double latency : reply.latencyMs) {
         ++submissionCalls_;
         acceptedOrders_ += reply.acceptedCount;
         recordMetric(latency);
     }
+    recordOrderOutcomes(reply);
+    applyBookSnapshot(reply.snapshot);
     for (const OrderOutcomeSnapshot& outcome : reply.outcomes) {
         const int row = orderHistoryTable_->rowCount();
         orderHistoryTable_->insertRow(row);
@@ -1547,7 +1753,17 @@ void MainWindow::appendLevel(QTreeWidget* tree, QTreeWidgetItem* parent,
     item->setText(1, QString::number(level.totalQuantity));
     item->setText(2, QString::number(level.orders.size()));
     item->setData(0, Qt::UserRole, level.price);
-    item->setForeground(0, sideColor(tree == buyTree_ ? Side::Buy : Side::Sell));
+    const Side side = tree == buyTree_ ? Side::Buy : Side::Sell;
+    const bool highlighted = latestRestingOrderID_ != 0 &&
+        latestRestingSide_ == side && latestRestingPrice_ == level.price;
+    for (int column = 0; column < 3; ++column) {
+        if (highlighted) {
+            item->setForeground(column, QColor("#f2f2fc"));
+            item->setBackground(column, QColor("#393552"));
+        } else {
+            item->setForeground(column, sideColor(side));
+        }
+    }
     appendLevel(tree, item, levels, level.left);
     appendLevel(tree, item, levels, level.right);
 }
@@ -1562,6 +1778,7 @@ const PriceLevelSnapshot* MainWindow::findLevel(
 
 void MainWindow::refreshQueue(QTreeWidget* tree, QTreeWidgetItem* item) {
     if (!item) return;
+    focusedQueueOrderID_ = 0;
     refreshQueue(tree == buyTree_ ? Side::Buy : Side::Sell,
                  item->data(0, Qt::UserRole).toInt());
     bookTabs_->setCurrentWidget(queueTable_->parentWidget());
@@ -1584,17 +1801,24 @@ void MainWindow::refreshQueue(Side side, int price) {
         queueTable_->setItem(row, 1, tableItem(QString::number(order.id)));
         queueTable_->setItem(row, 2, tableItem(QString::number(order.quantity)));
         queueTable_->setItem(row, 3, tableItem(QString::number(order.timestamp)));
+        if (order.id == latestRestingOrderID_ || order.id == focusedQueueOrderID_) {
+            for (int column = 0; column < queueTable_->columnCount(); ++column) {
+                queueTable_->item(row, column)->setBackground(QColor("#393552"));
+                queueTable_->item(row, column)->setForeground(QColor("#f2f2fc"));
+            }
+        }
         ++row;
     }
 }
 
 double MainWindow::drawBookTree(QGraphicsScene* scene,
                                 const std::vector<PriceLevelSnapshot>& levels,
-                                int root, double left, const QColor& color, Side side) {
-    constexpr double horizontalGap = 150.0;
-    constexpr double nodeWidth = 116.0;
-    constexpr double nodeHeight = 58.0;
-    constexpr double verticalGap = 105.0;
+                                int root, double left, const QColor& color, Side side,
+                                int highlightedPrice) {
+    constexpr double horizontalGap = 200.0;
+    constexpr double nodeWidth = 172.0;
+    constexpr double nodeHeight = 82.0;
+    constexpr double verticalGap = 125.0;
     const QString title = side == Side::Buy
         ? QStringLiteral("BUY AVL") : QStringLiteral("SELL AVL");
     auto* titleItem = scene->addText(title);
@@ -1655,31 +1879,37 @@ double MainWindow::drawBookTree(QGraphicsScene* scene,
                 layout(node.right, rightLeft, depth + 1);
             }
 
-            auto* nodeItem = scene->addEllipse(
+            const bool highlighted = highlightedPrice == node.price;
+            auto* nodeItem = scene->addRect(
                 centerX - nodeWidth / 2.0, centerY - nodeHeight / 2.0,
-                nodeWidth, nodeHeight, QPen(color, 2),
-                QBrush(QColor("#313244")));
+                nodeWidth, nodeHeight,
+                QPen(highlighted ? QColor("#cba6f7") : color, highlighted ? 3 : 2),
+                QBrush(highlighted ? QColor("#393552") : QColor("#242438")));
             nodeItem->setFlag(QGraphicsItem::ItemIsSelectable);
             nodeItem->setFlag(QGraphicsItem::ItemIsFocusable);
             nodeItem->setCursor(Qt::PointingHandCursor);
             nodeItem->setData(0, side == Side::Buy ? 0 : 1);
             nodeItem->setData(1, node.price);
+            nodeItem->setZValue(1);
             nodeItem->setToolTip(QStringLiteral(
                 "%1 price %2\nTotal quantity: %3\nOrders: %4\nClick to view FIFO queue")
                 .arg(title).arg(node.price).arg(node.totalQuantity)
                 .arg(node.orders.size()));
             auto* priceText = scene->addText(QString::number(node.price));
-            priceText->setDefaultTextColor(QColor("#cdd6f4"));
+            priceText->setFont(QFont(QStringLiteral("Segoe UI"), 14, QFont::DemiBold));
+            priceText->setDefaultTextColor(QColor("#f2f2fc"));
             priceText->setAcceptedMouseButtons(Qt::NoButton);
             priceText->setPos(centerX - priceText->boundingRect().width() / 2.0,
-                              centerY - 21.0);
-            auto* volumeText = scene->addText(QStringLiteral("%1 qty  /  %2 orders")
+                              centerY - 29.0);
+            auto* volumeText = scene->addText(QStringLiteral("Qty: %1  |  Orders: %2")
                 .arg(node.totalQuantity).arg(node.orders.size()));
-            volumeText->setDefaultTextColor(QColor("#a6adc8"));
-            volumeText->setFont(QFont(QStringLiteral("Segoe UI"), 8));
+            volumeText->setDefaultTextColor(QColor("#cdd6f4"));
+            volumeText->setFont(QFont(QStringLiteral("Segoe UI"), 10));
             volumeText->setAcceptedMouseButtons(Qt::NoButton);
             volumeText->setPos(centerX - volumeText->boundingRect().width() / 2.0,
-                               centerY + 1.0);
+                               centerY + 8.0);
+            priceText->setZValue(2);
+            volumeText->setZValue(2);
         };
     layout(root, left, 0);
     return nodeCount * horizontalGap;
@@ -1697,6 +1927,35 @@ void MainWindow::recordMetric(double latencyMs) {
     latencyPlot_->graph(0)->addData(x, latencyMs);
     if (!batchTimer_->isActive() || submissionCalls_ % 100 == 0) {
         updateMetricsDashboard();
+    }
+}
+
+void MainWindow::recordOrderOutcomes(const EngineReply& reply) {
+    const std::size_t latencyCount = reply.latencyMs.size();
+    const std::size_t firstSubmission = submissionCalls_ >= latencyCount
+        ? submissionCalls_ - latencyCount : 0;
+    for (std::size_t index = 0; index < reply.outcomes.size(); ++index) {
+        const OrderOutcomeSnapshot& outcome = reply.outcomes[index];
+        if (outcome.accepted && outcome.type == OrderType::Limit &&
+            outcome.remainingQuantity > 0) {
+            latestRestingOrderID_ = outcome.id;
+            latestRestingSide_ = outcome.side;
+            latestRestingPrice_ = outcome.price;
+            focusedQueueOrderID_ = 0;
+        }
+        if (!matchPricePlot_ || !outcome.accepted ||
+            outcome.executions.empty() || outcome.type != OrderType::Limit ||
+            (outcome.side != Side::Buy && outcome.side != Side::Sell)) {
+            continue;
+        }
+        const int graph = outcome.side == Side::Sell ? 1 : 0;
+        const double submission = static_cast<double>(firstSubmission + index + 1);
+        for (const Trade& trade : outcome.executions) {
+            matchPricePlot_->graph(graph)->addData(submission, trade.price);
+            matchPointInfo_.push_back({graph,
+                static_cast<std::uint64_t>(submission), trade.price, trade.quantity,
+                trade.tradeID, trade.buyOrderID, trade.sellOrderID});
+        }
     }
 }
 
@@ -1721,7 +1980,6 @@ void MainWindow::updateMetricsDashboard() {
     const double meanLatency = sortedLatency.empty() ? 0.0 :
         std::accumulate(sortedLatency.begin(), sortedLatency.end(), 0.0) /
             sortedLatency.size();
-    const std::uint64_t loggedEvents = bookSnapshot_.lastEventSequence;
     if (artifactPaths_) {
         artifactPaths_->setText(QStringLiteral(
             "Event log: %1  |  Metrics export: %2")
@@ -1738,13 +1996,19 @@ void MainWindow::updateMetricsDashboard() {
         latencyPlot_->yAxis->setRange(0.0, std::max(0.001, typicalLatency * 1.2));
     }
 
-    if (submissionCalls_ > plottedActivitySubmission_) {
-        const double eventCount = static_cast<double>(loggedEvents);
+    if (submissionCalls_ > plottedActivitySubmission_ ||
+        plottedActivityAccepted_ != acceptedOrders_ ||
+        plottedActivityTrades_ != bookSnapshot_.trades.size() ||
+        plottedActivityOpenOrders_ != bookSnapshot_.openOrders.size()) {
         activityPlot_->graph(0)->addData(latestSubmission, static_cast<double>(acceptedOrders_));
         activityPlot_->graph(1)->addData(
             latestSubmission, static_cast<double>(bookSnapshot_.trades.size()));
-        activityPlot_->graph(2)->addData(latestSubmission, eventCount);
+        activityPlot_->graph(2)->addData(
+            latestSubmission, static_cast<double>(bookSnapshot_.openOrders.size()));
         plottedActivitySubmission_ = submissionCalls_;
+        plottedActivityAccepted_ = acceptedOrders_;
+        plottedActivityTrades_ = bookSnapshot_.trades.size();
+        plottedActivityOpenOrders_ = bookSnapshot_.openOrders.size();
         for (int graph = 0; graph < activityPlot_->graphCount(); ++graph) {
             activityPlot_->graph(graph)->data()->removeBefore(
                 std::max(0.0, latestSubmission - 20000.0));
@@ -1786,7 +2050,7 @@ void MainWindow::updateMetricsDashboard() {
         activityPlot_->yAxis->setRange(0.0, std::max(
             10.0, std::max(static_cast<double>(acceptedOrders_),
                            std::max(static_cast<double>(bookSnapshot_.trades.size()),
-                                    static_cast<double>(loggedEvents))) * 1.15));
+                                    static_cast<double>(bookSnapshot_.openOrders.size()))) * 1.15));
     }
     if (!throughputRangeLocked_) {
         throughputPlot_->xAxis->setRange(
@@ -1801,6 +2065,38 @@ void MainWindow::updateMetricsDashboard() {
         }
         throughputPlot_->yAxis->setRange(0.0, maxRate * 1.15);
     }
+    if (matchPricePlot_) {
+        const double firstVisibleSubmission = std::max(0.0, latestSubmission - 20000.0);
+        double minimumPrice = std::numeric_limits<double>::max();
+        double maximumPrice = 0.0;
+        for (int graph = 0; graph < matchPricePlot_->graphCount(); ++graph) {
+            matchPricePlot_->graph(graph)->data()->removeBefore(
+                firstVisibleSubmission);
+            bool foundRange = false;
+            const QCPRange valueRange =
+                matchPricePlot_->graph(graph)->getValueRange(foundRange);
+            if (foundRange) {
+                minimumPrice = std::min(minimumPrice, valueRange.lower);
+                maximumPrice = std::max(maximumPrice, valueRange.upper);
+            }
+        }
+        matchPointInfo_.erase(std::remove_if(matchPointInfo_.begin(),
+            matchPointInfo_.end(), [firstVisibleSubmission](const MatchPointInfo& point) {
+                return point.submission < firstVisibleSubmission;
+            }), matchPointInfo_.end());
+        if (!matchPriceRangeLocked_) {
+            matchPricePlot_->xAxis->setRange(
+                std::max(0.0, latestSubmission - 100.0),
+                std::max(10.0, latestSubmission));
+            const double lowerPrice = minimumPrice == std::numeric_limits<double>::max()
+                ? 0.0 : std::max(0.0, minimumPrice * 0.9);
+            const double upperPrice = maximumPrice > 0.0
+                ? maximumPrice * 1.1 : 100.0;
+            matchPricePlot_->yAxis->setRange(lowerPrice,
+                std::max(lowerPrice + 1.0, upperPrice));
+        }
+        matchPricePlot_->replot(QCustomPlot::rpQueuedReplot);
+    }
     latencyPlot_->replot(QCustomPlot::rpQueuedReplot);
     activityPlot_->replot(QCustomPlot::rpQueuedReplot);
     submittedMetricValue_->setText(QString::number(submissionCalls_));
@@ -1809,30 +2105,25 @@ void MainWindow::updateMetricsDashboard() {
     latencyMetricValue_->setText(QStringLiteral("%1 ms").arg(meanLatency, 0, 'f', 4));
     percentileMetricValue_->setText(QStringLiteral("%1 / %2 ms")
         .arg(percentile(0.95), 0, 'f', 4).arg(percentile(0.99), 0, 'f', 4));
-    eventMetricValue_->setText(QString::number(loggedEvents));
     metricSummary_->setText(QStringLiteral(
-        "Mode: %1  |  Session rates: %2 submissions/s, %3 accepted/s, %4 trades/s"
-        "  |  Latest: %5 ms\nLatency percentiles use the most recent %6 calls. Rates use session wall time including idle periods. Per-order latency covers the engine submit call%7.")
-        .arg(fullSystemMode_ ? QStringLiteral("Full system (Worklet 3 enabled)")
-                             : QStringLiteral("Engine only"))
+        "Session rates: %1 submissions/s, %2 accepted/s, %3 trades/s"
+        "  |  Latest: %4 ms\nLatency percentiles use the most recent %5 calls. Rates use session wall time including idle periods. Per-order latency includes order submission and event processing; file flush is excluded.")
         .arg(submissionsPerSecond, 0, 'f', 1)
         .arg(acceptedPerSecond, 0, 'f', 1)
         .arg(tradesPerSecond, 0, 'f', 1)
         .arg(latencyPoints_.empty() ? 0.0 : latencyPoints_.back(), 0, 'f', 4)
-        .arg(latencyPoints_.size())
-        .arg(fullSystemMode_ ? QStringLiteral("; includes event enqueue and feed publication/drain, excludes disk flush")
-                             : QString()));
+        .arg(latencyPoints_.size()));
 
     if (!bookSnapshot_.feedActive) {
-        feedSummary_->setText(QStringLiteral(
-            "Worklet 3 feed: inactive in engine-only mode. Switch to Full system to collect event-log and feed diagnostics."));
+        eventActivitySummary_->setText(QStringLiteral(
+            "Event activity data is not available for this session."));
         return;
     }
     const FeedStats& stats = bookSnapshot_.feedStats;
     const ConsumerStats& consumer = bookSnapshot_.consumerStats;
     const std::uint64_t missedEvents = consumer.missedEvents;
-    feedSummary_->setText(QStringLiteral(
-        "WORKLET 3 FEED   Published: %1   Read: %2   Sequence: %3   Missed: %4   Overflows: %5   Capacity: %6   Avg publish: %7 ns   Max: %8 ns")
+    eventActivitySummary_->setText(QStringLiteral(
+        "EVENT ACTIVITY   Recorded: %1   Processed: %2   Sequence: %3   Gaps: %4   Overflows: %5   Capacity: %6   Avg publish: %7 ns   Max: %8 ns")
         .arg(stats.eventsPublished)
         .arg(consumer.eventsRead)
         .arg(stats.latestSequence)
@@ -1841,7 +2132,7 @@ void MainWindow::updateMetricsDashboard() {
         .arg(stats.capacity)
         .arg(stats.averagePublishTimeNs, 0, 'f', 1)
         .arg(stats.maxPublishTimeNs, 0, 'f', 1));
-    feedSummary_->setStyleSheet(
+    eventActivitySummary_->setStyleSheet(
         missedEvents > 0 || stats.overflowCount > 0
             ? QStringLiteral("color: #f38ba8;")
             : QStringLiteral("color: #94e2d5;"));
@@ -1899,8 +2190,7 @@ void MainWindow::exportMetrics() {
                   unit, details});
     };
 
-    const QString mode = fullSystemMode_ ? QStringLiteral("full_system")
-                                         : QStringLiteral("engine_only");
+    const QString mode = QStringLiteral("integrated");
     metric(QStringLiteral("submission_calls"), static_cast<double>(submissionCalls_),
            QStringLiteral("orders"), mode);
     metric(QStringLiteral("accepted_orders"), static_cast<double>(acceptedOrders_),
@@ -1947,9 +2237,8 @@ void MainWindow::exportMetrics() {
                bookSnapshot_.feedStats.maxPublishTimeNs, QStringLiteral("ns"));
     }
     writeRow({QStringLiteral("definition"), QStringLiteral("timing_boundary"), QString(),
-        QString(), fullSystemMode_
-            ? QStringLiteral("Per-order latency covers submit, event publication and feed drain; excludes disk flush.")
-            : QStringLiteral("Per-order latency covers the engine submit call; Worklet 3 is inactive.")});
+        QString(), QStringLiteral(
+            "Per-order latency covers submission and event processing; excludes log-file flush.")});
     writeRow({QStringLiteral("definition"), QStringLiteral("rates"), QString(),
         QString(), QStringLiteral("Session wall time includes idle periods; use CLI benchmark for capacity measurements.")});
     writeRow({QStringLiteral("record_type"), QStringLiteral("submission_index"),
@@ -2006,20 +2295,16 @@ void MainWindow::loadReplay(const QString& path) {
     replayCursor_ = 0;
     replayEventPageRequestID_ = 0;
     updateReplayProgress(0);
-    replayTable_->setRowCount(0);
+    updateReplayView(ReplaySnapshot{});
     eventTable_->setRowCount(0);
     replayEventPageStart_ = 0;
     replayEventPageLabel_->setText(QStringLiteral("No events loaded"));
     replayEventPreviousButton_->setEnabled(false);
     replayEventNextButton_->setEnabled(false);
-    if (fullSystemMode_) {
-        pendingReplayPath_ = path;
-        replayFlushRequestID_ = nextRequestID_++;
-        engineWorker_->flushEventLog(replayFlushRequestID_);
-        replayStatus_->setText(QStringLiteral("Flushing the active event log..."));
-        return;
-    }
-    readReplayFile(path);
+    pendingReplayPath_ = path;
+    replayFlushRequestID_ = nextRequestID_++;
+    engineWorker_->flushEventLog(replayFlushRequestID_);
+    replayStatus_->setText(QStringLiteral("Flushing the active event log..."));
 }
 
 void MainWindow::readReplayFile(const QString& path) {
@@ -2138,16 +2423,102 @@ void MainWindow::updateReplayProgress(std::size_t cursor) {
 }
 
 void MainWindow::updateReplayView(const ReplaySnapshot& snapshot) {
-    replayTable_->setRowCount(static_cast<int>(snapshot.levels.size()));
-    for (std::size_t row = 0; row < snapshot.levels.size(); ++row) {
-        const ReplayLevel& level = snapshot.levels[row];
-        QStringList ids;
-        for (int id : level.orderIDs) ids.push_back(QString::number(id));
-        replayTable_->setItem(static_cast<int>(row), 0, tableItem(sideName(level.side)));
-        replayTable_->item(static_cast<int>(row), 0)->setForeground(sideColor(level.side));
-        replayTable_->setItem(static_cast<int>(row), 1, tableItem(QString::number(level.price)));
-        replayTable_->setItem(static_cast<int>(row), 2, tableItem(QString::number(level.totalQuantity)));
-        replayTable_->setItem(static_cast<int>(row), 3, tableItem(ids.join(QStringLiteral(", "))));
+    replayTable_->setRowCount(static_cast<int>(snapshot.orders.size()));
+    std::unordered_map<int, const ReplayOrder*> orderByID;
+    orderByID.reserve(snapshot.orders.size());
+    for (const ReplayOrder& order : snapshot.orders) {
+        orderByID.emplace(order.id, &order);
+    }
+    for (std::size_t row = 0; row < snapshot.orders.size(); ++row) {
+        const ReplayOrder& order = snapshot.orders[row];
+        replayTable_->setItem(static_cast<int>(row), 0, tableItem(QString::number(order.id)));
+        replayTable_->setItem(static_cast<int>(row), 1, tableItem(orderTypeName(order.orderType)));
+        replayTable_->setItem(static_cast<int>(row), 2, tableItem(sideName(order.side)));
+        replayTable_->item(static_cast<int>(row), 2)->setForeground(sideColor(order.side));
+        replayTable_->setItem(static_cast<int>(row), 3, tableItem(QString::number(order.price)));
+        replayTable_->setItem(static_cast<int>(row), 4, tableItem(QString::number(order.quantity)));
+        replayTable_->setItem(static_cast<int>(row), 5, tableItem(QString::number(order.timestamp)));
+    }
+
+    replayTreeScene_->clear();
+    const auto buildSideTree = [&snapshot, &orderByID](
+        Side side, std::vector<PriceLevelSnapshot>& result) {
+        std::vector<const ReplayLevel*> levels;
+        for (const ReplayLevel& level : snapshot.levels) {
+            if (level.side == side) levels.push_back(&level);
+        }
+        std::sort(levels.begin(), levels.end(),
+                  [](const ReplayLevel* left, const ReplayLevel* right) {
+                      return left->price < right->price;
+                  });
+        std::function<int(int, int)> build = [&](int first, int last) {
+            if (first >= last) return -1;
+            const int middle = first + (last - first) / 2;
+            const ReplayLevel& source = *levels[static_cast<std::size_t>(middle)];
+            const int index = static_cast<int>(result.size());
+            result.push_back({side, source.price, source.totalQuantity, {}, -1, -1});
+            PriceLevelSnapshot& level = result.back();
+            std::size_t fifoPosition = 1;
+            for (int orderID : source.orderIDs) {
+                const auto found = orderByID.find(orderID);
+                if (found == orderByID.end()) continue;
+                const ReplayOrder& order = *found->second;
+                level.orders.push_back({order.id, order.side, order.price,
+                    order.quantity, order.timestamp, fifoPosition++});
+            }
+            const int left = build(first, middle);
+            const int right = build(middle + 1, last);
+            result[static_cast<std::size_t>(index)].left = left;
+            result[static_cast<std::size_t>(index)].right = right;
+            return index;
+        };
+        return build(0, static_cast<int>(levels.size()));
+    };
+
+    std::vector<PriceLevelSnapshot> replayBuys;
+    std::vector<PriceLevelSnapshot> replaySells;
+    const int buyRoot = buildSideTree(Side::Buy, replayBuys);
+    const int sellRoot = buildSideTree(Side::Sell, replaySells);
+    const ReplayOrder* latestReplayOrder = nullptr;
+    for (const ReplayOrder& order : snapshot.orders) {
+        if (order.orderType != OrderType::Limit) continue;
+        if (!latestReplayOrder || order.sequenceID > latestReplayOrder->sequenceID ||
+            (order.sequenceID == latestReplayOrder->sequenceID &&
+             order.id > latestReplayOrder->id)) {
+            latestReplayOrder = &order;
+        }
+    }
+    constexpr double treeGap = 130.0;
+    const double buyWidth = drawBookTree(
+        replayTreeScene_, replayBuys, buyRoot, 0.0, sideColor(Side::Buy), Side::Buy,
+        latestReplayOrder && latestReplayOrder->side == Side::Buy
+            ? latestReplayOrder->price : -1);
+    const double sellWidth = drawBookTree(
+        replayTreeScene_, replaySells, sellRoot, buyWidth + treeGap,
+        sideColor(Side::Sell), Side::Sell,
+        latestReplayOrder && latestReplayOrder->side == Side::Sell
+            ? latestReplayOrder->price : -1);
+    const auto treeHeight = [](const std::vector<PriceLevelSnapshot>& levels, int root) {
+        std::function<int(int)> height = [&](int index) {
+            if (index < 0) return 0;
+            const PriceLevelSnapshot& level = levels[static_cast<std::size_t>(index)];
+            return 1 + std::max(height(level.left), height(level.right));
+        };
+        return height(root);
+    };
+    const int maxHeight = std::max(treeHeight(replayBuys, buyRoot),
+                                   treeHeight(replaySells, sellRoot));
+    const QRectF sceneRect(0, 0, std::max(900.0, buyWidth + treeGap + sellWidth),
+        std::max(380.0, 140.0 + maxHeight * 125.0));
+    replayTreeScene_->setSceneRect(sceneRect);
+    replayTreeSummary_->setText(QStringLiteral(
+        "Best bid: %1   Best ask: %2   Active orders: %3   Levels: %4")
+        .arg(snapshot.hasBestBid ? QString::number(snapshot.bestBid) : QStringLiteral("-"))
+        .arg(snapshot.hasBestAsk ? QString::number(snapshot.bestAsk) : QStringLiteral("-"))
+        .arg(snapshot.orders.size())
+        .arg(snapshot.levels.size()));
+    if (replayTreeView_->transform().isIdentity()) {
+        replayTreeView_->fitScene(sceneRect);
     }
 }
 

@@ -70,7 +70,13 @@ int main(int argc, char* argv[]) {
             }, 2);
             require(waitForReply(operationLoop, received) && reply.batch &&
                     reply.submittedCount == 2 && reply.acceptedCount == 2 &&
-                    reply.snapshot.trades.size() == 1 && reply.outcomes.size() == 2,
+                    reply.snapshot.trades.size() == 1 && reply.outcomes.size() == 2 &&
+                    reply.outcomes.front().executions.size() == 1 &&
+                    reply.outcomes.front().executions.front().price == 100 &&
+                    reply.outcomes.front().executions.front().quantity == 2 &&
+                    reply.outcomes.front().executions.front().buyOrderID == 1 &&
+                    reply.outcomes.front().executions.front().sellOrderID == 2 &&
+                    reply.outcomes.back().executions.empty(),
                     "worker batch did not produce expected trade and order outcomes");
 
             received = false;

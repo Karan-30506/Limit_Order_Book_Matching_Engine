@@ -17,6 +17,7 @@ struct ReplayOrder {
     int quantity = 0;
     long long timestamp = 0;
     OrderType orderType = OrderType::Limit;
+    std::uint64_t sequenceID = 0;
 };
 
 struct ReplayLevel {

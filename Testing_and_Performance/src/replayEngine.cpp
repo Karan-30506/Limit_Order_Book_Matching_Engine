@@ -123,7 +123,8 @@ ReplayResult ReplayBook::apply(const Event& event) {
         auto finished = finishPending();
         if (!finished.success) return fail(event, finished.message);
         state_->pending = std::make_unique<ReplayState::PendingOrder>(ReplayState::PendingOrder{
-            {event.orderID, event.side, event.price, event.quantity, event.orderTimestamp, event.orderType}, 0});
+            {event.orderID, event.side, event.price, event.quantity, event.orderTimestamp,
+             event.orderType, event.sequenceID}, 0});
         return {true, event.sequenceID, ""};
     }
 
@@ -231,7 +232,9 @@ ReplayResult ReplayBook::apply(const Event& event) {
         auto finished = finishPending();
         if (!finished.success) return fail(event, finished.message);
         if (!removeOrder(*state_, event.orderID)) return fail(event, "modify references an inconsistent order");
-        addOrder(*state_, {event.orderID, event.side, event.price, event.quantity, event.orderTimestamp});
+        addOrder(*state_, {event.orderID, event.side, event.price,
+                           event.quantity, event.orderTimestamp,
+                           OrderType::Limit, event.sequenceID});
         return {true, event.sequenceID, ""};
     }
 
@@ -301,7 +304,8 @@ std::vector<std::string> ReplayBook::compareWith(Book& liveBook) const {
                     differences.push_back("live order-queue traversal contains a cycle");
                     break;
                 }
-                actualOrders.push_back({order->id, order->side, order->price, order->quantity, order->timestamp, OrderType::Limit});
+                actualOrders.push_back({order->id, order->side, order->price,
+                    order->quantity, order->timestamp, OrderType::Limit, 0});
             }
             level = liveBook.getNextLevel(level);
         }

@@ -54,6 +54,7 @@ private:
     void cancelOrder();
     void modifyOrder();
     void handleEngineReply(const EngineReply& reply);
+    void recordOrderOutcomes(const EngineReply& reply);
     void applyBookSnapshot(const BookSnapshot& snapshot);
     void setOrderActionsEnabled(bool enabled);
     void zoomBookView(double factor);
@@ -70,7 +71,8 @@ private:
         const std::vector<PriceLevelSnapshot>& levels, int price) const;
     double drawBookTree(QGraphicsScene* scene,
                         const std::vector<PriceLevelSnapshot>& levels, int root,
-                        double left, const QColor& color, Side side);
+                        double left, const QColor& color, Side side,
+                        int highlightedPrice = -1);
     void appendReplayStep();
     void resetReplay();
     void fastForwardReplay();
@@ -82,6 +84,8 @@ private:
     void displayReplayEventPage(const EngineReply& reply);
     void validateReplayAgainstLive();
     void updateReplayView(const ReplaySnapshot& snapshot);
+    void updateTopKOrders();
+    void openOrderQueue(int orderID, Side side, int price);
     void chooseCsvFile();
     void loadCsv(const QString& path);
     void recordMetric(double latencyMs);
@@ -104,16 +108,18 @@ private:
     std::size_t replayEventCount_ = 0;
     std::size_t replayEventPageStart_ = 0;
     std::uint64_t nextTimestamp_ = 1;
-    bool fullSystemMode_ = false;
     bool engineReady_ = false;
     bool engineRequestPending_ = false;
     bool batchInFlight_ = false;
     bool batchCancelRequested_ = false;
-    bool reducedMotion_ = false;
-    bool treeOpenGl_ = true;
     bool latencyRangeLocked_ = false;
     bool activityRangeLocked_ = false;
     bool throughputRangeLocked_ = false;
+    bool matchPriceRangeLocked_ = false;
+    int latestRestingOrderID_ = 0;
+    int latestRestingPrice_ = 0;
+    int focusedQueueOrderID_ = 0;
+    Side latestRestingSide_ = Side::Buy;
     std::uint64_t nextRequestID_ = 1;
     std::uint64_t resetRequestID_ = 0;
     std::uint64_t replayValidationRequestID_ = 0;
@@ -148,12 +154,13 @@ private:
     QTableWidget* ordersTable_ = nullptr;
     QTableWidget* tradesTable_ = nullptr;
     QTableWidget* replayTable_ = nullptr;
+    QTableWidget* topBuyOrdersTable_ = nullptr;
+    QTableWidget* topSellOrdersTable_ = nullptr;
     QTableWidget* eventTable_ = nullptr;
     QTableView* csvTable_ = nullptr;
     QTableWidget* orderPageOrdersTable_ = nullptr;
     QTableWidget* orderPageTradesTable_ = nullptr;
     QTableWidget* orderHistoryTable_ = nullptr;
-    QComboBox* modeCombo_ = nullptr;
     QComboBox* sideCombo_ = nullptr;
     QComboBox* typeCombo_ = nullptr;
     QSpinBox* idInput_ = nullptr;
@@ -163,9 +170,10 @@ private:
     QProgressBar* replayProgress_ = nullptr;
     QProgressBar* csvProgress_ = nullptr;
     QLabel* replayStatus_ = nullptr;
+    QLabel* replayTreeSummary_ = nullptr;
     QLabel* metricSummary_ = nullptr;
     QLabel* queueSummary_ = nullptr;
-    QLabel* feedSummary_ = nullptr;
+    QLabel* eventActivitySummary_ = nullptr;
     QLabel* csvStatus_ = nullptr;
     QLabel* artifactPaths_ = nullptr;
     QLabel* bookSummary_ = nullptr;
@@ -174,9 +182,10 @@ private:
     QLabel* tradeMetricValue_ = nullptr;
     QLabel* latencyMetricValue_ = nullptr;
     QLabel* percentileMetricValue_ = nullptr;
-    QLabel* eventMetricValue_ = nullptr;
     TreeGraphicsView* graphicsView_ = nullptr;
     QGraphicsScene* graphicsScene_ = nullptr;
+    TreeGraphicsView* replayTreeView_ = nullptr;
+    QGraphicsScene* replayTreeScene_ = nullptr;
     QStackedWidget* pageStack_ = nullptr;
     QTabWidget* bookTabs_ = nullptr;
     QPushButton* bookNavButton_ = nullptr;
@@ -201,14 +210,29 @@ private:
     QPushButton* replayEventPreviousButton_ = nullptr;
     QPushButton* replayEventNextButton_ = nullptr;
     QLabel* replayEventPageLabel_ = nullptr;
+    QSpinBox* topKInput_ = nullptr;
     QTimer* batchTimer_ = nullptr;
     QTimer* dashboardTimer_ = nullptr;
     QTimer* replayTimer_ = nullptr;
     QCustomPlot* latencyPlot_ = nullptr;
     QCustomPlot* activityPlot_ = nullptr;
     QCustomPlot* throughputPlot_ = nullptr;
+    QCustomPlot* matchPricePlot_ = nullptr;
+    struct MatchPointInfo {
+        int graph = 0;
+        std::uint64_t submission = 0;
+        int price = 0;
+        int quantity = 0;
+        std::uint64_t tradeID = 0;
+        int buyOrderID = 0;
+        int sellOrderID = 0;
+    };
+    std::vector<MatchPointInfo> matchPointInfo_;
     std::vector<double> latencyPoints_;
     std::size_t plottedActivitySubmission_ = 0;
+    std::size_t plottedActivityAccepted_ = 0;
+    std::size_t plottedActivityTrades_ = 0;
+    std::size_t plottedActivityOpenOrders_ = 0;
 };
 
 #endif

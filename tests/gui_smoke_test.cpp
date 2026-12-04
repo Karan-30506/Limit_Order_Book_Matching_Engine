@@ -3,10 +3,15 @@
 #include <qcustomplot.h>
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDebug>
 #include <QEventLoop>
+#include <QGraphicsView>
 #include <QHeaderView>
 #include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QTableWidget>
 #include <QTimer>
 
@@ -37,6 +42,64 @@ int main(int argc, char* argv[]) {
         orderHistory->horizontalHeaderItem(3)->text() != QStringLiteral("Price")) {
         std::cerr << "GUI smoke test failed: order history is not horizontally scrollable.\n";
         return 1;
+    }
+    auto* matchPricePlot = window.findChild<QCustomPlot*>(
+        QStringLiteral("matchPricePlot"));
+    auto* topKInput = window.findChild<QSpinBox*>(QStringLiteral("topKInput"));
+    auto* topBuy = window.findChild<QTableWidget*>(QStringLiteral("topBuyOrdersTable"));
+    auto* topSell = window.findChild<QTableWidget*>(QStringLiteral("topSellOrdersTable"));
+    auto* replayOrders = window.findChild<QTableWidget*>(
+        QStringLiteral("replayedOrdersTable"));
+    auto* replayTree = window.findChild<QGraphicsView*>(
+        QStringLiteral("reconstructedTreeView"));
+    auto* replayZoomIn = window.findChild<QPushButton*>(
+        QStringLiteral("reconstructedTreeZoomIn"));
+    auto* replayZoomOut = window.findChild<QPushButton*>(
+        QStringLiteral("reconstructedTreeZoomOut"));
+    auto* replayFit = window.findChild<QPushButton*>(
+        QStringLiteral("reconstructedTreeFit"));
+    bool hasRemovedControl = false;
+    for (QCheckBox* checkBox : window.findChildren<QCheckBox*>()) {
+        if (checkBox->text().contains(QStringLiteral("OpenGL"), Qt::CaseInsensitive) ||
+            checkBox->text().contains(QStringLiteral("animation"), Qt::CaseInsensitive)) {
+            hasRemovedControl = true;
+        }
+    }
+    bool mentionsWorkletThree = false;
+    for (QLabel* label : window.findChildren<QLabel*>()) {
+        if (label->text().contains(QStringLiteral("Worklet 3"), Qt::CaseInsensitive)) {
+            mentionsWorkletThree = true;
+        }
+    }
+    if (!matchPricePlot || matchPricePlot->graphCount() != 2 ||
+        matchPricePlot->graph(0)->name() != QStringLiteral("Limit buy") ||
+        matchPricePlot->graph(1)->name() != QStringLiteral("Limit sell") ||
+        !matchPricePlot->xAxis->grid()->subGridVisible() ||
+        !matchPricePlot->yAxis->grid()->subGridVisible() ||
+        !topKInput || !topBuy || !topSell || !replayOrders || !replayTree ||
+        replayTree->dragMode() != QGraphicsView::ScrollHandDrag ||
+        replayTree->transformationAnchor() != QGraphicsView::AnchorUnderMouse ||
+        !replayZoomIn || !replayZoomOut || !replayFit ||
+        hasRemovedControl || mentionsWorkletThree) {
+        std::cerr << "GUI smoke test failed: revised order book, metrics, or replay UI is incomplete.\n";
+        return 1;
+    }
+    const double replayScaleBeforeZoom = replayTree->transform().m11();
+    replayZoomIn->click();
+    if (replayTree->transform().m11() <= replayScaleBeforeZoom) {
+        std::cerr << "GUI smoke test failed: reconstructed tree zoom-in did not change its scale.\n";
+        return 1;
+    }
+    replayZoomOut->click();
+    replayFit->click();
+    for (QComboBox* combo : window.findChildren<QComboBox*>()) {
+        for (int index = 0; index < combo->count(); ++index) {
+            if (combo->itemText(index).contains(QStringLiteral("Engine only"),
+                                                Qt::CaseInsensitive)) {
+                std::cerr << "GUI smoke test failed: engine-only mode is still selectable.\n";
+                return 1;
+            }
+        }
     }
 
     latencyPlot->mouseWheel(nullptr);

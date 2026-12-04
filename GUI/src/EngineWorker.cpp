@@ -19,6 +19,7 @@ namespace {
 std::vector<OrderOutcomeSnapshot> buildOutcomes(
     const std::vector<OrderCommand>& commands,
     const std::vector<std::pair<bool, QString>>& results,
+    const std::vector<std::size_t>& tradeEnds,
     std::size_t firstTrade,
     const BookSnapshot& snapshot) {
     std::unordered_map<int, int> executed;
@@ -30,6 +31,7 @@ std::vector<OrderOutcomeSnapshot> buildOutcomes(
 
     std::vector<OrderOutcomeSnapshot> outcomes;
     outcomes.reserve(results.size());
+    std::size_t previousTrade = firstTrade;
     for (std::size_t index = 0; index < results.size(); ++index) {
         const OrderCommand& command = commands[index];
         const bool accepted = results[index].first;
@@ -59,10 +61,18 @@ std::vector<OrderOutcomeSnapshot> buildOutcomes(
                 reason = QStringLiteral("Filled");
             }
         }
-        outcomes.push_back({command.id, command.side, command.type,
+        OrderOutcomeSnapshot outcome{command.id, command.side, command.type,
                             command.quantity, filled, remaining, accepted, reason,
                             command.price, command.originalType, command.originalSide,
-                            command.hasOriginalInput});
+                            command.hasOriginalInput, {}};
+        const std::size_t tradeEnd = index < tradeEnds.size()
+            ? std::min(tradeEnds[index], snapshot.trades.size()) : previousTrade;
+        for (std::size_t tradeIndex = previousTrade;
+             tradeIndex < tradeEnd; ++tradeIndex) {
+            outcome.executions.push_back(snapshot.trades[tradeIndex]);
+        }
+        previousTrade = tradeEnd;
+        outcomes.push_back(std::move(outcome));
     }
     return outcomes;
 }
@@ -129,6 +139,7 @@ void EngineWorker::submit(OrderCommand command, std::uint64_t requestID) {
                               command.timestamp, command.side);
             const std::size_t firstTrade = service_->tradeCount();
             const SubmissionResult result = service_->submitOrder(order, command.type);
+            const std::size_t tradeEnd = service_->tradeCount();
             reply.success = result.success;
             reply.message = result.success
                 ? QStringLiteral("Accepted order %1").arg(command.id)
@@ -151,6 +162,7 @@ void EngineWorker::submit(OrderCommand command, std::uint64_t requestID) {
             reply.snapshot = service_->snapshot();
             reply.outcomes = buildOutcomes({command},
                 {{result.success, QString::fromStdString(result.reason)}},
+                {tradeEnd},
                 firstTrade, reply.snapshot);
         } catch (const std::exception& error) {
             reply.success = false;
@@ -171,6 +183,8 @@ void EngineWorker::submitBatch(std::vector<OrderCommand> commands,
         reply.latencyMs.reserve(commands.size());
         std::vector<std::pair<bool, QString>> results;
         results.reserve(commands.size());
+        std::vector<std::size_t> tradeEnds;
+        tradeEnds.reserve(commands.size());
         const std::size_t firstTrade = service_->tradeCount();
         for (const OrderCommand& command : commands) {
             const auto started = std::chrono::steady_clock::now();
@@ -179,6 +193,7 @@ void EngineWorker::submitBatch(std::vector<OrderCommand> commands,
                 const Order order(command.id, command.price, command.quantity,
                                   command.timestamp, command.side);
                 const SubmissionResult result = service_->submitOrder(order, command.type);
+                tradeEnds.push_back(service_->tradeCount());
                 results.emplace_back(result.success,
                                      QString::fromStdString(result.reason));
                 reply.success = reply.success && result.success;
@@ -218,7 +233,8 @@ void EngineWorker::submitBatch(std::vector<OrderCommand> commands,
         }
         try {
             reply.snapshot = service_->snapshot();
-            reply.outcomes = buildOutcomes(commands, results, firstTrade, reply.snapshot);
+            reply.outcomes = buildOutcomes(
+                commands, results, tradeEnds, firstTrade, reply.snapshot);
         } catch (const std::exception& error) {
             reply.success = false;
             reply.fatalError = true;

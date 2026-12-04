@@ -36,6 +36,7 @@ struct OrderOutcomeSnapshot {
     QString originalType;
     QString originalSide;
     bool hasOriginalInput = false;
+    std::vector<Trade> executions;
 };
 
 struct ReplayEventSnapshot {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -222,6 +223,38 @@ void testReplayDetectsPriorityViolation() {
             "replay accepted an unexecuted marketable limit order");
 }
 
+void testReplaySnapshotPreservesOrderSequence() {
+    std::vector<Event> events(2);
+    events[0].sequenceID = 1;
+    events[0].type = EventType::NEW_ORDER;
+    events[0].orderID = 501;
+    events[0].side = Side::Buy;
+    events[0].price = 90;
+    events[0].quantity = 1;
+    events[0].orderTimestamp = 200;
+    events[1].sequenceID = 2;
+    events[1].type = EventType::NEW_ORDER;
+    events[1].orderID = 502;
+    events[1].side = Side::Sell;
+    events[1].price = 110;
+    events[1].quantity = 1;
+    events[1].orderTimestamp = 100;
+
+    ReplayEngine replay(events);
+    const ReplayResult result = replay.replayTo();
+    const ReplaySnapshot snapshot = replay.snapshot();
+    require(result.success && snapshot.orders.size() == 2,
+            "replay snapshot did not retain both resting orders");
+    const auto latest = std::max_element(
+        snapshot.orders.begin(), snapshot.orders.end(),
+        [](const ReplayOrder& left, const ReplayOrder& right) {
+            return left.sequenceID < right.sequenceID;
+        });
+    require(latest != snapshot.orders.end() && latest->id == 502 &&
+            latest->sequenceID == 2,
+            "replay snapshot did not preserve event order independently of timestamps");
+}
+
 void testMarketDataFeedOverflowRecovery() {
     MarketDataFeed feed(2);
     const std::uint64_t consumer = feed.registerConsumer();
@@ -298,6 +331,7 @@ int main() {
         testIntegratedMatchingFeedReplayAndPersistence();
         testParserRejectsWrongJsonTypes();
         testReplayDetectsPriorityViolation();
+        testReplaySnapshotPreservesOrderSequence();
         testMarketDataFeedOverflowRecovery();
         testPerformanceMetrics();
         testWideTradeIDPersistence();
